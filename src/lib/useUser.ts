@@ -3,6 +3,10 @@
 import { useEffect, useState } from "react";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { getFirebaseAuth, isFirebaseConfigured } from "./firebase/client";
+import { recordLogin } from "./firebase/preferences";
+
+/** Evita di registrare l'accesso a ogni componente che usa useUser nella stessa pagina. */
+const recordedThisPage = new Set<string>();
 
 export interface UseUser {
   user: User | null;
@@ -25,6 +29,11 @@ export function useUser(): UseUser {
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setLoading(false);
+      if (u && !recordedThisPage.has(u.uid)) {
+        recordedThisPage.add(u.uid);
+        // Best effort: un errore qui non deve bloccare l'app.
+        recordLogin(u.uid).catch(() => recordedThisPage.delete(u.uid));
+      }
     });
     return unsub;
   }, []);

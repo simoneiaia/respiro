@@ -44,11 +44,11 @@ Non sostituisce consulenza legale. Verifica con un professionista prima di scala
    Se condividi Respiro in community, usa il testo in `DATA_CONTROLLER.scopeNote`: la community **non** è titolare del trattamento. Evita che altri presentino lo strumento come proprio.
 
 6. **Backup Firebase**  
-   Verifica in console se sono attivi backup automatici e se la retention è coerente con la policy (24 mesi inattività / 24 mesi risultati).
+   Verificato il 2026-12-12: nessun backup programmato, PITR disattivato (version retention 1 ora). Coerente con la policy. Database Firestore in regione `nam5` (Stati Uniti).
 
 7. **Job retention operativo (mensile)**  
    Script: `npm run retention:audit` (dry-run) oppure `npm run retention:apply` (assessment >24 mesi + account inattivi).  
-   Auth: token `firebase login` oppure service account (`GOOGLE_APPLICATION_CREDENTIALS`).  
+   Auth: service account (`GOOGLE_APPLICATION_CREDENTIALS`, consigliato: copre anche Firebase Auth) oppure token `firebase login` (solo Firestore).  
    Nessun preavviso email individuale: la privacy v3.2 è il preavviso art. 13.  
    Reminder operativo: email + evento calendario mensile al titolare.
 

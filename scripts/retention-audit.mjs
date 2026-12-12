@@ -2,11 +2,11 @@
 /**
  * Audit (e opzionale purge) retention GDPR per Respiro.
  *
- * Policy (LEGAL v3.1):
+ * Policy (privacy v3.2):
  * - assessments: max 24 mesi dalla created_at
- * - users inattivi: 24 mesi senza accesso (last_login_at / updated_at / created_at)
- * - --apply cancella assessment scaduti + account inattivi (Firestore), senza preavviso email
- *   (la privacy v3.2 e il preavviso generale art. 13)
+ * - account inattivi: 24 mesi senza attività (vedi scripts/retention-core.mjs)
+ * - --apply cancella assessment scaduti + account inattivi, senza preavviso email
+ *   (la privacy v3.2 è il preavviso generale art. 13)
  *
  * Uso:
  *   npm run retention:audit              # dry-run
@@ -14,8 +14,11 @@
  *   node scripts/retention-audit.mjs --json
  *
  * Auth (in ordine):
- *   1. GOOGLE_APPLICATION_CREDENTIALS (service account) — consente anche delete Auth
- *   2. Token da `firebase login` (~/.config/configstore/firebase-tools.json)
+ *   1. GOOGLE_APPLICATION_CREDENTIALS (service account): legge e cancella anche Firebase Auth.
+ *      Modalità completa, da preferire.
+ *   2. Token da `firebase login` (~/.config/configstore/firebase-tools.json): solo Firestore.
+ *      Gli account Auth senza documento `users` non vengono valutati e gli account Auth
+ *      degli inattivi restano da eliminare a mano in Console. Il report lo segnala.
  */
 
 import { createRequire } from "module";
@@ -23,6 +26,7 @@ import { writeFileSync, mkdirSync, readFileSync, existsSync } from "fs";
 import { dirname, join } from "path";
 import { homedir } from "os";
 import { fileURLToPath } from "url";
+import { addMonths, classifyAssessments, findInactiveUsers } from "./retention-core.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -32,16 +36,6 @@ const AS_JSON = process.argv.includes("--json");
 const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "respiro-benessere";
 const ASSESSMENT_MONTHS = Number(process.env.RETENTION_ASSESSMENT_MONTHS || 24);
 const INACTIVITY_MONTHS = Number(process.env.RETENTION_INACTIVITY_MONTHS || 24);
-
-function addMonths(date, months) {
-  const d = new Date(date);
-  d.setMonth(d.getMonth() + months);
-  return d;
-}
-
-function monthsAgo(months) {
-  return addMonths(new Date(), -months);
-}
 
 function loadFirebaseCliToken() {
   const p = join(homedir(), ".config/configstore/firebase-tools.json");
@@ -76,103 +70,117 @@ function firestoreValue(v) {
 }
 
 function docToObject(doc) {
-  const fields = doc.fields || {};
   const data = {};
-  for (const [k, v] of Object.entries(fields)) data[k] = firestoreValue(v);
-  const id = doc.name.split("/").pop();
-  return { id, data };
+  for (const [k, v] of Object.entries(doc.fields || {})) data[k] = firestoreValue(v);
+  return { id: doc.name.split("/").pop(), data };
 }
 
-async function listCollectionRest(accessToken, collectionId) {
-  const docs = [];
-  let pageToken = "";
-  do {
-    const url = new URL(
-      `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/${collectionId}`,
-    );
-    url.searchParams.set("pageSize", "300");
-    if (pageToken) url.searchParams.set("pageToken", pageToken);
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Firestore REST ${collectionId}: ${res.status} ${text}`);
-    }
-    const json = await res.json();
-    for (const doc of json.documents || []) docs.push(docToObject(doc));
-    pageToken = json.nextPageToken || "";
-  } while (pageToken);
-  return docs;
+/** Backend Firestore via REST con token CLI. Nessun accesso a Firebase Auth. */
+function restBackend(accessToken) {
+  const base = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  return {
+    name: "firebase-cli-token",
+    async list(collectionId) {
+      const docs = [];
+      let pageToken = "";
+      do {
+        const url = new URL(`${base}/${collectionId}`);
+        url.searchParams.set("pageSize", "300");
+        if (pageToken) url.searchParams.set("pageToken", pageToken);
+        const res = await fetch(url, { headers });
+        if (!res.ok) {
+          throw new Error(`Firestore REST ${collectionId}: ${res.status} ${await res.text()}`);
+        }
+        const json = await res.json();
+        for (const doc of json.documents || []) docs.push(docToObject(doc));
+        pageToken = json.nextPageToken || "";
+      } while (pageToken);
+      return docs;
+    },
+    async remove(collectionId, id) {
+      const res = await fetch(`${base}/${collectionId}/${id}`, { method: "DELETE", headers });
+      if (!res.ok) {
+        throw new Error(`Delete ${collectionId}/${id}: ${res.status} ${await res.text()}`);
+      }
+    },
+    listAuthUsers: null,
+    deleteAuthUser: null,
+  };
 }
 
-async function deleteDocRest(accessToken, collectionId, id) {
-  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents/${collectionId}/${id}`;
-  const res = await fetch(url, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${accessToken}` },
+/** Backend Admin SDK con service account: Firestore + Firebase Auth. */
+function adminBackend() {
+  const functionsRequire = createRequire(join(ROOT, "functions/package.json"));
+  const { getApps, initializeApp } = functionsRequire("firebase-admin/app");
+  const { getFirestore } = functionsRequire("firebase-admin/firestore");
+  const { getAuth } = functionsRequire("firebase-admin/auth");
+  if (!getApps().length) initializeApp({ projectId: PROJECT_ID });
+  const db = getFirestore();
+  const auth = getAuth();
+  return {
+    name: "firebase-admin",
+    async list(collectionId) {
+      const snap = await db.collection(collectionId).get();
+      return snap.docs.map((d) => ({ id: d.id, data: d.data() }));
+    },
+    async remove(collectionId, id) {
+      await db.collection(collectionId).doc(id).delete();
+    },
+    async listAuthUsers() {
+      const out = [];
+      let pageToken;
+      do {
+        const page = await auth.listUsers(1000, pageToken);
+        for (const u of page.users) out.push({ uid: u.uid, metadata: u.metadata });
+        pageToken = page.pageToken;
+      } while (pageToken);
+      return out;
+    },
+    async deleteAuthUser(uid) {
+      await auth.deleteUser(uid);
+    },
+  };
+}
+
+async function run(backend) {
+  const now = new Date();
+  const cutoffAssessments = addMonths(now, -ASSESSMENT_MONTHS);
+  const cutoffInactivity = addMonths(now, -INACTIVITY_MONTHS);
+
+  const assessments = await backend.list("assessments");
+  const users = await backend.list("users");
+  const authUsers = backend.listAuthUsers ? await backend.listAuthUsers() : null;
+
+  const { expired, invalidDate } = classifyAssessments(assessments, cutoffAssessments);
+  const { inactive, undetermined } = findInactiveUsers({
+    users,
+    authUsers,
+    assessments,
+    cutoff: cutoffInactivity,
   });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Delete ${collectionId}/${id}: ${res.status} ${text}`);
+
+  const warnings = [];
+  if (!authUsers) {
+    warnings.push(
+      "Firebase Auth non letto (token CLI): account senza documento users non valutati; " +
+        "gli account Auth degli inattivi vanno eliminati in Console. Usa GOOGLE_APPLICATION_CREDENTIALS.",
+    );
   }
-}
-
-async function runWithRest(accessToken) {
-  const cutoffAssessments = monthsAgo(ASSESSMENT_MONTHS);
-  const cutoffInactivity = monthsAgo(INACTIVITY_MONTHS);
-
-  const assessments = await listCollectionRest(accessToken, "assessments");
-  const users = await listCollectionRest(accessToken, "users");
-
-  const expiredAssessments = [];
-  for (const { id, data } of assessments) {
-    const created = data.created_at ? new Date(data.created_at) : null;
-    if (!created || Number.isNaN(created.getTime())) continue;
-    if (created < cutoffAssessments) {
-      expiredAssessments.push({
-        id,
-        user_id: data.user_id ?? null,
-        created_at: data.created_at,
-        band: data.band ?? null,
-      });
-    }
+  if (invalidDate.length) {
+    warnings.push(`${invalidDate.length} risultati con created_at mancante o non valida: controlla a mano.`);
+  }
+  if (undetermined.length) {
+    warnings.push(`${undetermined.length} account senza alcuna data di attività: non cancellati, controlla a mano.`);
   }
 
-  const inactiveUsers = [];
-  for (const { id, data } of users) {
-    const candidates = [
-      data.last_login_at,
-      data.last_access_at,
-      data.updated_at,
-      data.created_at,
-      data.reminder_enabled_at,
-    ]
-      .filter(Boolean)
-      .map((v) => new Date(v))
-      .filter((d) => !Number.isNaN(d.getTime()));
-
-    const lastActivity =
-      candidates.length > 0
-        ? new Date(Math.max(...candidates.map((d) => d.getTime())))
-        : null;
-
-    // Solo con data di attivita chiara oltre soglia (niente delete "alla cieca")
-    if (lastActivity && lastActivity < cutoffInactivity) {
-      inactiveUsers.push({
-        id,
-        email: data.email ?? null,
-        last_activity_at: lastActivity.toISOString(),
-        note: "oltre soglia inattivita",
-      });
-    }
-  }
-
+  // Report minimizzato: solo identificativi tecnici, nessuna email o contenuto.
   const report = {
-    generated_at: new Date().toISOString(),
+    generated_at: now.toISOString(),
     project_id: PROJECT_ID,
     mode: APPLY ? "apply" : "dry-run",
-    auth: "firebase-cli-token",
+    auth: backend.name,
+    auth_users_checked: Boolean(authUsers),
     policy: {
       assessment_max_months: ASSESSMENT_MONTHS,
       inactivity_months: INACTIVITY_MONTHS,
@@ -182,142 +190,53 @@ async function runWithRest(accessToken) {
     },
     counts: {
       assessments_scanned: assessments.length,
-      assessments_expired: expiredAssessments.length,
-      users_scanned: users.length,
-      users_inactive_candidates: inactiveUsers.length,
+      assessments_expired: expired.length,
+      assessments_invalid_date: invalidDate.length,
+      users_docs_scanned: users.length,
+      auth_users_scanned: authUsers ? authUsers.length : null,
+      users_inactive: inactive.length,
+      users_undetermined: undetermined.length,
     },
-    expired_assessments: expiredAssessments,
-    inactive_user_candidates: inactiveUsers,
+    expired_assessments: expired,
+    invalid_date_assessments: invalidDate,
+    inactive_users: inactive,
+    undetermined_users: undetermined,
+    warnings,
     actions_taken: [],
   };
 
   if (APPLY) {
-    for (const item of expiredAssessments) {
-      await deleteDocRest(accessToken, "assessments", item.id);
-      report.actions_taken.push({ type: "deleted_assessment", id: item.id });
+    const deleted = new Set();
+    const removeAssessment = async (id, type, extra = {}) => {
+      if (deleted.has(id)) return;
+      await backend.remove("assessments", id);
+      deleted.add(id);
+      report.actions_taken.push({ type, id, ...extra });
+    };
+    for (const item of expired) {
+      await removeAssessment(item.id, "deleted_assessment");
     }
-    for (const user of inactiveUsers) {
-      const userAssessments = assessments.filter((a) => a.data.user_id === user.id);
-      for (const a of userAssessments) {
-        await deleteDocRest(accessToken, "assessments", a.id);
-        report.actions_taken.push({
-          type: "deleted_assessment_for_inactive_user",
-          id: a.id,
-          user_id: user.id,
-        });
+    for (const user of inactive) {
+      for (const a of assessments.filter((x) => x.data?.user_id === user.id)) {
+        await removeAssessment(a.id, "deleted_assessment_for_inactive_user", { user_id: user.id });
       }
-      await deleteDocRest(accessToken, "users", user.id);
-      report.actions_taken.push({ type: "deleted_user_doc", id: user.id });
-    }
-  }
-
-  return report;
-}
-
-async function runWithAdmin() {
-  const functionsRequire = createRequire(join(ROOT, "functions/package.json"));
-  const { getApps, initializeApp } = functionsRequire("firebase-admin/app");
-  const { getFirestore } = functionsRequire("firebase-admin/firestore");
-  const { getAuth } = functionsRequire("firebase-admin/auth");
-  if (!getApps().length) initializeApp({ projectId: PROJECT_ID });
-  const db = getFirestore();
-  const cutoffAssessments = monthsAgo(ASSESSMENT_MONTHS);
-  const cutoffInactivity = monthsAgo(INACTIVITY_MONTHS);
-
-  const assessmentsSnap = await db.collection("assessments").get();
-  const usersSnap = await db.collection("users").get();
-
-  const expiredAssessments = [];
-  for (const doc of assessmentsSnap.docs) {
-    const data = doc.data();
-    const created = data.created_at ? new Date(data.created_at) : null;
-    if (!created || Number.isNaN(created.getTime())) continue;
-    if (created < cutoffAssessments) {
-      expiredAssessments.push({
-        id: doc.id,
-        user_id: data.user_id ?? null,
-        created_at: data.created_at,
-        band: data.band ?? null,
-      });
-    }
-  }
-
-  const inactiveUsers = [];
-  for (const doc of usersSnap.docs) {
-    const data = doc.data();
-    const candidates = [
-      data.last_login_at,
-      data.last_access_at,
-      data.updated_at,
-      data.created_at,
-      data.reminder_enabled_at,
-    ]
-      .filter(Boolean)
-      .map((v) => new Date(v))
-      .filter((d) => !Number.isNaN(d.getTime()));
-    const lastActivity =
-      candidates.length > 0
-        ? new Date(Math.max(...candidates.map((d) => d.getTime())))
-        : null;
-    if (lastActivity && lastActivity < cutoffInactivity) {
-      inactiveUsers.push({
-        id: doc.id,
-        email: data.email ?? null,
-        last_activity_at: lastActivity.toISOString(),
-        note: "oltre soglia inattivita",
-      });
-    }
-  }
-
-  const report = {
-    generated_at: new Date().toISOString(),
-    project_id: PROJECT_ID,
-    mode: APPLY ? "apply" : "dry-run",
-    auth: "firebase-admin",
-    policy: {
-      assessment_max_months: ASSESSMENT_MONTHS,
-      inactivity_months: INACTIVITY_MONTHS,
-      assessment_cutoff: cutoffAssessments.toISOString(),
-      inactivity_cutoff: cutoffInactivity.toISOString(),
-      prior_notice_required: false,
-    },
-    counts: {
-      assessments_scanned: assessmentsSnap.size,
-      assessments_expired: expiredAssessments.length,
-      users_scanned: usersSnap.size,
-      users_inactive_candidates: inactiveUsers.length,
-    },
-    expired_assessments: expiredAssessments,
-    inactive_user_candidates: inactiveUsers,
-    actions_taken: [],
-  };
-
-  if (APPLY) {
-    for (const item of expiredAssessments) {
-      await db.collection("assessments").doc(item.id).delete();
-      report.actions_taken.push({ type: "deleted_assessment", id: item.id });
-    }
-    for (const user of inactiveUsers) {
-      const q = await db.collection("assessments").where("user_id", "==", user.id).get();
-      for (const d of q.docs) {
-        await d.ref.delete();
-        report.actions_taken.push({
-          type: "deleted_assessment_for_inactive_user",
-          id: d.id,
-          user_id: user.id,
-        });
+      if (user.firestore_doc) {
+        await backend.remove("users", user.id);
+        report.actions_taken.push({ type: "deleted_user_doc", id: user.id });
       }
-      await db.collection("users").doc(user.id).delete();
-      report.actions_taken.push({ type: "deleted_user_doc", id: user.id });
-      try {
-        await getAuth().deleteUser(user.id);
-        report.actions_taken.push({ type: "deleted_auth_user", id: user.id });
-      } catch (e) {
-        report.actions_taken.push({
-          type: "auth_delete_skipped",
-          id: user.id,
-          reason: e instanceof Error ? e.message : String(e),
-        });
+      if (backend.deleteAuthUser && user.auth_user) {
+        try {
+          await backend.deleteAuthUser(user.id);
+          report.actions_taken.push({ type: "deleted_auth_user", id: user.id });
+        } catch (e) {
+          report.actions_taken.push({
+            type: "auth_delete_failed",
+            id: user.id,
+            reason: e instanceof Error ? e.message : String(e),
+          });
+        }
+      } else if (!backend.deleteAuthUser) {
+        report.actions_taken.push({ type: "auth_delete_pending_manual", id: user.id });
       }
     }
   }
@@ -337,30 +256,28 @@ function printReport(report) {
     return;
   }
 
+  const c = report.counts;
+  const p = report.policy;
   console.log(`Respiro retention audit (${report.mode})`);
   console.log(`Progetto: ${report.project_id} · auth: ${report.auth}`);
-  console.log(`Assessments scansionati: ${report.counts.assessments_scanned}`);
-  console.log(
-    `Assessments scaduti (>${report.policy.assessment_max_months} mesi): ${report.counts.assessments_expired}`,
-  );
-  console.log(`Users scansionati: ${report.counts.users_scanned}`);
-  console.log(
-    `Users candidati inattivita (>${report.policy.inactivity_months} mesi): ${report.counts.users_inactive_candidates}`,
-  );
-  if (APPLY) {
+  console.log(`Risultati scansionati: ${c.assessments_scanned}`);
+  console.log(`Risultati scaduti (>${p.assessment_max_months} mesi): ${c.assessments_expired}`);
+  console.log(`Documenti users: ${c.users_docs_scanned}`);
+  console.log(`Account Firebase Auth: ${c.auth_users_scanned ?? "non letti"}`);
+  console.log(`Account inattivi (>${p.inactivity_months} mesi): ${c.users_inactive}`);
+  for (const w of report.warnings) console.log(`ATTENZIONE: ${w}`);
+  if (report.mode === "apply") {
     console.log(`Azioni eseguite: ${report.actions_taken.length}`);
   } else {
-    console.log(
-      "Dry-run: nessuna cancellazione. Usa npm run retention:apply per purge automatica (assessment scaduti + account inattivi).",
-    );
+    console.log("Dry-run: nessuna cancellazione. Usa npm run retention:apply per la purge.");
   }
   console.log(`Report: ${outPath}`);
 }
 
 async function main() {
-  let report;
+  let backend;
   if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
-    report = await runWithAdmin();
+    backend = adminBackend();
   } else {
     const token = process.env.FIREBASE_ACCESS_TOKEN || loadFirebaseCliToken();
     if (!token) {
@@ -368,9 +285,9 @@ async function main() {
         "Nessuna credenziale. Imposta GOOGLE_APPLICATION_CREDENTIALS oppure esegui firebase login.",
       );
     }
-    report = await runWithRest(token);
+    backend = restBackend(token);
   }
-  printReport(report);
+  printReport(await run(backend));
 }
 
 main().catch((err) => {

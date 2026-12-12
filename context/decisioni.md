@@ -9,3 +9,4 @@ Formato: data, decisione, motivo.
 - 2026-11-27: dati anonimi ancora solo in memoria; nessun salvataggio persistente aggiunto per conservare i progressi. Il report usa lo stato del risultato aggiornato e il salvataggio fallito può essere ritentato soltanto nello stesso account.
 
 - 2026-11-27: il proprietario ha autorizzato il merge delle PR #10 e #11 dopo risoluzione dei conflitti e verifica del risultato combinato. Le email restano disattivate; nessun deploy Functions previsto.
+- 2026-12-12: inattività calcolata come data più recente tra `users.last_login_at` (nuovo, scritto al login max 1 volta al giorno), altre date del documento users, ultimo risultato salvato e metadati Firebase Auth. Motivo: `updated_at` cambiava solo con le preferenze promemoria e avrebbe cancellato utenti attivi. Account senza date mai cancellati. Report retention senza email (minimizzazione).
