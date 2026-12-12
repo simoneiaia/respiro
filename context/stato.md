@@ -2,12 +2,18 @@
 
 Ultimo aggiornamento: 2026-12-12
 
-## 2026-12-12 · Check retention e correzione inattività (ramo `fix/retention-inattivita`)
-Check mensile eseguito in dry-run: 1 risultato, 1 documento users, 0 scaduti, 0 inattivi. Nessuna cancellazione. Backup Firestore: nessuno programmato, PITR disattivato (coerente con la policy); regione `nam5`.
+## 2026-12-12 · Check retention, correzione inattività, deploy
+Check mensile in dry-run: 1 risultato, 1 documento users, 0 scaduti, 0 inattivi. Nessuna cancellazione. Backup Firestore: nessuno programmato, PITR disattivato (coerente con la policy); regione `nam5`.
 
-Trovati e corretti nel ramo due difetti: (1) l'inattività si basava su `users.updated_at`, aggiornato solo dalle preferenze promemoria, quindi un utente attivo poteva essere cancellato; (2) account Auth senza documento `users` mai valutati e account Auth mai cancellati con token CLI. Ora l'app registra `last_login_at` (max 1 volta al giorno) e lo script usa la data più recente tra documento, ultimo risultato e Auth. Report senza email. Verifiche: TypeScript, 30 test, build, dry-run sul progetto reale col nuovo script.
+PR #14 unita a main e pubblicata su Firebase Hosting (solo hosting, regole Firestore invariate). Corregge: (1) inattività basata su `users.updated_at`, aggiornato solo dalle preferenze promemoria, che avrebbe cancellato utenti attivi; (2) account Auth senza documento `users` mai valutati e account Auth mai cancellati con token CLI. Ora l'app registra `last_login_at` (max 1 volta al giorno) e lo script usa la data più recente tra documento, ultimo risultato e Auth. Report senza email.
 
-Prossimi passi: revisione e merge della PR, poi deploy Hosting (serve per registrare `last_login_at`). Creare un service account per la modalità completa: percorso Admin non ancora provato dal vivo. Aggiornare il percorso locale nell'evento calendario mensile (punta a `~/Documents/mental-check-app-md`, che non esiste).
+Verifiche: TypeScript, 30 test, build con config Firebase di produzione (stesso appId del sito precedente), dry-run sul progetto reale. Online: home e /accedi caricano, pulsante Google presente, nessun errore console, bundle pubblicato contiene `last_login_at`.
+
+Copia locale per il job mensile: `~/Documents/respiro` (con `.env.production.local`, ignorato da git). Evento calendario mensile aggiornato con il nuovo percorso e i passi.
+
+Build di deploy: serve `.env.production.local` con la config web (`firebase apps:sdkconfig WEB --project respiro-benessere`). Senza, la build esce senza login.
+
+Restano: collaudo con account Google reale (login, poi controllo `last_login_at` in Console); service account per la modalità completa (Auth), non creato; percorso Admin e `--apply` non provati dal vivo.
 
 ## Progetto
 Respiro è un self-check orientativo per maggiorenni, non una scala clinica validata. Frontend Next.js 16 / React 19 con export statico su Firebase Hosting; Google Sign-In e storico facoltativo Firestore. App: https://respiro-benessere.web.app.
