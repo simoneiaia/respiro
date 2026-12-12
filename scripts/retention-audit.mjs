@@ -13,20 +13,26 @@
  *   npm run retention:apply              # purge automatica
  *   node scripts/retention-audit.mjs --json
  *
- * Auth (in ordine):
- *   1. GOOGLE_APPLICATION_CREDENTIALS (service account): legge e cancella anche Firebase Auth.
- *      Modalità completa, da preferire.
- *   2. Token da `firebase login` (~/.config/configstore/firebase-tools.json): solo Firestore.
- *      Gli account Auth senza documento `users` non vengono valutati e gli account Auth
- *      degli inattivi restano da eliminare a mano in Console. Il report lo segnala.
+ * Credenziali (in ordine):
+ *   1. GOOGLE_APPLICATION_CREDENTIALS (service account), via Admin SDK.
+ *   2. Token da `firebase login` (~/.config/configstore/firebase-tools.json), via REST.
+ *      Se scaduto viene rinnovato in automatico eseguendo la CLI firebase.
+ * Entrambe le modalità leggono Firestore e Firebase Auth e cancellano anche l'account Auth
+ * degli inattivi.
  */
 
 import { createRequire } from "module";
+import { execSync } from "child_process";
 import { writeFileSync, mkdirSync, readFileSync, existsSync } from "fs";
 import { dirname, join } from "path";
 import { homedir } from "os";
 import { fileURLToPath } from "url";
-import { addMonths, classifyAssessments, findInactiveUsers } from "./retention-core.mjs";
+import {
+  addMonths,
+  authUserFromRest,
+  classifyAssessments,
+  findInactiveUsers,
+} from "./retention-core.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -37,15 +43,31 @@ const PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "respiro-benessere";
 const ASSESSMENT_MONTHS = Number(process.env.RETENTION_ASSESSMENT_MONTHS || 24);
 const INACTIVITY_MONTHS = Number(process.env.RETENTION_INACTIVITY_MONTHS || 24);
 
-function loadFirebaseCliToken() {
-  const p = join(homedir(), ".config/configstore/firebase-tools.json");
-  if (!existsSync(p)) return null;
+const CLI_CONFIG = join(homedir(), ".config/configstore/firebase-tools.json");
+
+function readCliTokens() {
+  if (!existsSync(CLI_CONFIG)) return null;
   try {
-    const cfg = JSON.parse(readFileSync(p, "utf8"));
-    return cfg?.tokens?.access_token || null;
+    return JSON.parse(readFileSync(CLI_CONFIG, "utf8"))?.tokens ?? null;
   } catch {
     return null;
   }
+}
+
+/** Token di `firebase login`; se scade entro 2 minuti lo rinnova lanciando la CLI. */
+function loadFirebaseCliToken() {
+  let tokens = readCliTokens();
+  if (!tokens?.access_token) return null;
+  const expiresAt = Number(tokens.expires_at || 0);
+  if (!expiresAt || expiresAt - Date.now() < 120_000) {
+    try {
+      execSync("npx --yes firebase-tools projects:list", { stdio: "ignore" });
+      tokens = readCliTokens();
+    } catch {
+      /* se il rinnovo fallisce la chiamata REST restituirà 401 con messaggio chiaro */
+    }
+  }
+  return tokens?.access_token || null;
 }
 
 function firestoreValue(v) {
@@ -75,10 +97,11 @@ function docToObject(doc) {
   return { id: doc.name.split("/").pop(), data };
 }
 
-/** Backend Firestore via REST con token CLI. Nessun accesso a Firebase Auth. */
+/** Backend REST con token CLI: Firestore + Firebase Auth (Identity Toolkit). */
 function restBackend(accessToken) {
   const base = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
   const headers = { Authorization: `Bearer ${accessToken}` };
+  const idt = `https://identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts`;
   return {
     name: "firebase-cli-token",
     async list(collectionId) {
@@ -104,8 +127,29 @@ function restBackend(accessToken) {
         throw new Error(`Delete ${collectionId}/${id}: ${res.status} ${await res.text()}`);
       }
     },
-    listAuthUsers: null,
-    deleteAuthUser: null,
+    async listAuthUsers() {
+      const out = [];
+      let pageToken = "";
+      do {
+        const url = new URL(`${idt}:batchGet`);
+        url.searchParams.set("maxResults", "1000");
+        if (pageToken) url.searchParams.set("nextPageToken", pageToken);
+        const res = await fetch(url, { headers });
+        if (!res.ok) throw new Error(`Auth REST batchGet: ${res.status} ${await res.text()}`);
+        const json = await res.json();
+        for (const u of json.users || []) out.push(authUserFromRest(u));
+        pageToken = json.nextPageToken || "";
+      } while (pageToken);
+      return out;
+    },
+    async deleteAuthUser(uid) {
+      const res = await fetch(`${idt}:delete`, {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ localId: uid }),
+      });
+      if (!res.ok) throw new Error(`Auth REST delete: ${res.status} ${await res.text()}`);
+    },
   };
 }
 

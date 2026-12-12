@@ -48,7 +48,7 @@ Non sostituisce consulenza legale. Verifica con un professionista prima di scala
 
 7. **Job retention operativo (mensile)**  
    Script: `npm run retention:audit` (dry-run) oppure `npm run retention:apply` (assessment >24 mesi + account inattivi).  
-   Auth: service account (`GOOGLE_APPLICATION_CREDENTIALS`, consigliato: copre anche Firebase Auth) oppure token `firebase login` (solo Firestore).  
+   Auth: basta `firebase login` (copre Firestore e Firebase Auth); service account opzionale.  
    Nessun preavviso email individuale: la privacy v3.2 è il preavviso art. 13.  
    Reminder operativo: email + evento calendario mensile al titolare.
 

@@ -24,14 +24,17 @@ Niente email di preavviso individuale: la privacy (v3.2) è già l’informazion
 | Risultati salvati | max 24 mesi dalla creazione | delete automatico con `--apply` |
 | Account inattivo | 24 mesi senza attività | delete automatico doc utente + risultati (Auth se service account) |
 
-**Attività dell'account** = data più recente tra: ultimo accesso registrato dall'app (`users.last_login_at`, aggiornato al massimo una volta al giorno), altre date del documento `users`, ultimo risultato salvato, metadati Firebase Auth (`lastSignInTime`, solo con service account). Account senza nessuna data: mai cancellati, segnalati nel report. Logica in `scripts/retention-core.mjs`, testata in `scripts/__tests__/`.
+**Attività dell'account** = data più recente tra: ultimo accesso registrato dall'app (`users.last_login_at`, aggiornato al massimo una volta al giorno), altre date del documento `users`, ultimo risultato salvato, metadati Firebase Auth (`lastSignInTime`, `lastRefreshTime`, `creationTime`). Account senza nessuna data: mai cancellati, segnalati nel report. Logica in `scripts/retention-core.mjs`, testata in `scripts/__tests__/`.
 
 Il report contiene solo identificativi tecnici (nessuna email). Resta in `scripts/reports/`, escluso da git: cancellalo dopo il controllo.
 
-## Auth script
+## Credenziali script
 
-- Preferito: service account in `GOOGLE_APPLICATION_CREDENTIALS`. Legge Firebase Auth: valuta anche gli account senza documento `users` e cancella l'account Auth degli inattivi.
-- Fallback: token da `firebase login`. Solo Firestore: il report avvisa che Auth non è stato letto e, con `--apply`, segna `auth_delete_pending_manual` per ogni account Auth da eliminare in Console.
+- Basta `firebase login` (token CLI, rinnovato in automatico se scaduto). Lo script legge Firestore e Firebase Auth via REST e, con `--apply`, cancella anche l'account Auth degli inattivi. Nessun service account necessario.
+- In alternativa: service account in `GOOGLE_APPLICATION_CREDENTIALS` (Admin SDK), stesso comportamento.
+- Se Auth non è leggibile il report lo dice con una riga ATTENZIONE.
+
+Verificato il 2026-12-12: lettura di 4 account Auth e permesso di cancellazione su Auth e Firestore (prova su id inesistente, nessun dato toccato).
 
 ## Backup
 
