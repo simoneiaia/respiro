@@ -13,7 +13,11 @@ Copia locale per il job mensile: `~/Documents/respiro` (con `.env.production.loc
 
 Build di deploy: serve `.env.production.local` con la config web (`firebase apps:sdkconfig WEB --project respiro-benessere`). Senza, la build esce senza login.
 
-Restano: collaudo con account Google reale (login, poi controllo `last_login_at` in Console); service account per la modalità completa (Auth), non creato; percorso Admin e `--apply` non provati dal vivo.
+Dopo (stesso giorno): PR #15 (websocket-driver 0.8.3, avvisi Dependabot a zero) unita e ripubblicata. PR #16: lo script legge e cancella gli account Firebase Auth via REST con il token di `firebase login` (rinnovato in automatico): nessun service account necessario. Prima 3 account Auth su 4 erano fuori controllo perché senza documento `users`. Permesso di cancellazione provato su id inesistente, nessun dato toccato. 33 test.
+
+Collaudo reale con account Google del proprietario: login riuscito, documento `users` creato con `last_login_at` e promemoria spenti, storico visibile in dashboard; ricaricando la pagina nessuna nuova scrittura (limite giornaliero ok). Audit dopo il collaudo: 1 risultato, 2 documenti users, 4 account Auth, 0 inattivi.
+
+Note minori: in console compaiono avvisi Cross-Origin-Opener-Policy del popup Google (noti, non bloccano il login). `--apply` non ancora eseguito su casi reali: nessun dato scaduto o inattivo esistente.
 
 ## Progetto
 Respiro è un self-check orientativo per maggiorenni, non una scala clinica validata. Frontend Next.js 16 / React 19 con export statico su Firebase Hosting; Google Sign-In e storico facoltativo Firestore. App: https://respiro-benessere.web.app.
