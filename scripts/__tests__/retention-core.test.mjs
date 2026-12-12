@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   addMonths,
+  authUserFromRest,
   classifyAssessments,
   findInactiveUsers,
   lastActivity,
@@ -126,5 +127,33 @@ describe("findInactiveUsers", () => {
       cutoff: CUTOFF,
     });
     expect(JSON.stringify(inactive)).not.toContain("@");
+  });
+});
+
+describe("authUserFromRest", () => {
+  it("converte i millisecondi di Identity Toolkit e alimenta il calcolo", () => {
+    const u = authUserFromRest({
+      localId: "u9",
+      createdAt: String(Date.parse(OLD)),
+      lastLoginAt: String(Date.parse(RECENT)),
+      lastRefreshAt: OLD,
+      email: "x@example.com",
+    });
+    expect(u.uid).toBe("u9");
+    expect(JSON.stringify(u)).not.toContain("@");
+    const { inactive } = findInactiveUsers({ users: [], authUsers: [u], assessments: [], cutoff: CUTOFF });
+    expect(inactive).toEqual([]);
+  });
+  it("account vecchio senza altri segnali risulta inattivo", () => {
+    const u = authUserFromRest({ localId: "u8", createdAt: String(Date.parse(OLD)), lastLoginAt: String(Date.parse(OLD)) });
+    const { inactive } = findInactiveUsers({ users: [], authUsers: [u], assessments: [], cutoff: CUTOFF });
+    expect(inactive.map((x) => x.id)).toEqual(["u8"]);
+  });
+  it("campi mancanti o non numerici diventano null", () => {
+    expect(authUserFromRest({ localId: "u7", lastLoginAt: "boh" }).metadata).toEqual({
+      lastSignInTime: null,
+      creationTime: null,
+      lastRefreshTime: null,
+    });
   });
 });

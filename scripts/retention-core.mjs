@@ -42,6 +42,23 @@ function maxDate(dates) {
 }
 
 /**
+ * Converte un utente dell'API REST Identity Toolkit (accounts:batchGet)
+ * nel formato { uid, metadata } usato da findInactiveUsers.
+ * lastLoginAt e createdAt sono millisecondi in stringa, lastRefreshAt è ISO.
+ */
+export function authUserFromRest(u) {
+  const ms = (v) => (v == null || v === "" || Number.isNaN(Number(v)) ? null : Number(v));
+  return {
+    uid: u.localId,
+    metadata: {
+      lastSignInTime: ms(u.lastLoginAt),
+      creationTime: ms(u.createdAt),
+      lastRefreshTime: u.lastRefreshAt ?? null,
+    },
+  };
+}
+
+/**
  * @param {{id: string, data: object}[]} assessments
  * @param {Date} cutoff
  */
